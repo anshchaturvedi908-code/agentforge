@@ -1,0 +1,16 @@
+# Orchestration & Agent Graph
+langgraph
+langchain-core
+
+# LLM Providers (use Gemini, Groq, or both)
+langchain-google-genai
+langchain-groq
+
+# Tools & Data Extraction
+tavily-python
+pymupdf
+
+# UI & Environment Secrets
+streamlit
+python-dotenv
+pydantic

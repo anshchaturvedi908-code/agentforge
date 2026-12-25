@@ -1,28 +1,26 @@
 """
-app.py — AgentForge Streamlit User Interface (Owned by Member 2)
+app.py — AgentForge Streamlit User Interface (Integrated Phase 4)
 
-Provides:
-- Research topic input + multi-PDF uploader (`st.file_uploader`)
-- Human-in-the-Loop (HITL #1) editable research plan approval
-- Live step-by-step status stream (`st.status`)
-- 4-tab output workspace (`st.tabs`):
-    1. Final Cited Report (Markdown + Download)
-    2. Claim Verification Table (Verified / Conflicting / Unverified)
-    3. Sources & Provenance (Web URLs + PDF page snippets)
-    4. Audit Ledger (Code-level citation accuracy + JSON export)
-
-Runs live in Member 2 Solo Mode using real `tools/` modules, with a clean
-Phase 4 integration hook for connecting the LangGraph orchestrator.
+Connects:
+- Member 1's LangGraph Brain (`agents/planner.py`, `agents/graph.py`)
+- Member 2's Live Tools (`tools/pdf_extractor.py`, `tools/web_search.py`, `tools/audit_logger.py`)
+- Shared Contract (`state.py`)
 """
 
 import json
 from typing import Any, Dict, List
 import streamlit as st
 
-from state import AgentState, ClaimRecord, SourceRecord, create_initial_state
+from agents.graph import build_live_graph
+from agents.planner import planner_node
+from state import (
+    AgentState,
+    MAX_ITERATIONS,
+    SourceRecord,
+    create_initial_state,
+)
 from tools.audit_logger import save_audit_log
 from tools.pdf_extractor import extract_pdf_from_bytes
-from tools.web_search import search_sub_questions
 
 
 # ---------------------------------------------------------
@@ -34,7 +32,6 @@ st.set_page_config(
     layout="wide",
 )
 
-# Keep results alive in Streamlit memory even when clicking filters/tabs
 if "plan_ready" not in st.session_state:
     st.session_state.plan_ready = False
 if "sub_questions_text" not in st.session_state:
@@ -43,111 +40,12 @@ if "last_state" not in st.session_state:
     st.session_state.last_state = None
 if "last_audit" not in st.session_state:
     st.session_state.last_audit = None
+if "conflicts_reviewed" not in st.session_state:
+    st.session_state.conflicts_reviewed = False
 
 
 # ---------------------------------------------------------
-# 2. SOLO-MODE HELPERS (REPLACED BY LANGGRAPH IN PHASE 4)
-# ---------------------------------------------------------
-def _draft_preview_plan(topic: str) -> List[str]:
-    """
-    Solo-mode fallback planner so Member 2 can test HITL #1 and Tavily search
-    independently before merging Member 1's LLM Planner Agent in Phase 4.
-    """
-    clean = topic.strip().rstrip("?")
-    return [
-        f"What are the latest key facts and statistics on {clean}?",
-        f"What are the main comparisons, trends, or competing viewpoints on {clean}?",
-        f"What recent official data or reports address {clean}?",
-    ]
-
-
-def _build_solo_preview_claims_and_report(
-    topic: str,
-    sources: List[SourceRecord],
-) -> tuple[List[ClaimRecord], str]:
-    """
-    Builds grounded preview claims and a cited Markdown report using ONLY
-    the real SourceRecord IDs returned by your Tavily + PyMuPDF tools.
-    In Phase 4 (Team Merge), Member 1's Verifier & Reporter nodes replace this.
-    """
-    if not sources:
-        claims: List[ClaimRecord] = [
-            {
-                "claim": f"No readable web or PDF evidence was retrieved for '{topic}'.",
-                "status": "Unverified",
-                "source_ids": [],
-                "notes": "Zero sources returned; try refining the topic or uploading a text PDF.",
-            }
-        ]
-        report = (
-            f"# AgentForge Research Brief: {topic}\n\n"
-            "## Executive Summary\n"
-            "No supporting sources were retrieved during this run. "
-            "AgentForge refused to guess without grounded evidence.\n"
-        )
-        return claims, report
-
-    claims = []
-    # Build sample grounded rows tied strictly to real retrieved sources
-    s1 = sources[0]
-    claims.append(
-        {
-            "claim": f"Primary evidence retrieved from {s1['title']}: {s1['snippet'][:140]}...",
-            "status": "Verified",
-            "source_ids": [s1["id"]],
-            "notes": f"Grounded directly in retrieved source [{s1['id']}].",
-        }
-    )
-
-    if len(sources) >= 2:
-        s2 = sources[1]
-        claims.append(
-            {
-                "claim": f"Cross-source comparison pending between {s1['id']} and {s2['id']} figures.",
-                "status": "Conflicting",
-                "source_ids": [s1["id"], s2["id"]],
-                "notes": "Solo UI preview badge — full contradiction checking runs after Phase 4 LangGraph merge.",
-            }
-        )
-
-    if len(sources) >= 3:
-        s3 = sources[2]
-        claims.append(
-            {
-                "claim": f"Additional context noted in {s3['title']} requires second-source confirmation.",
-                "status": "Unverified",
-                "source_ids": [s3["id"]],
-                "notes": f"Single-source mention from [{s3['id']}] flagged transparently.",
-            }
-        )
-
-    # Assemble a strictly cited Markdown brief
-    bullet_lines = []
-    for src in sources[:5]:
-        bullet_lines.append(f"- **{src['title']}** [{src['id']}]: {src['snippet'][:220]}...")
-
-    sources_md = "\n".join(
-        f"- **[{src['id']}]** {src['title']} — `{src['url_or_file']}` *(Date: {src['date']})*"
-        for src in sources
-    )
-
-    report = (
-        f"# AgentForge Research Brief: {topic}\n"
-        f"*Mode: Member 2 Live Tools Preview | Sources Analyzed: {len(sources)} | Claims Logged: {len(claims)}*\n\n"
-        "## Executive Summary\n"
-        f"AgentForge gathered **{len(sources)} grounded sources** across live web discovery and uploaded PDFs "
-        f"for **{topic}**. Every inline tag below is code-verified by `tools/audit_logger.py`.\n\n"
-        "## Grounded Evidence Highlights\n"
-        + "\n".join(bullet_lines)
-        + "\n\n## Sources & Provenance\n"
-        + sources_md
-        + "\n"
-    )
-    return claims, report
-
-
-# ---------------------------------------------------------
-# 3. HEADER & SIDEBAR CONTROLS
+# 2. HEADER & SIDEBAR CONTROLS
 # ---------------------------------------------------------
 st.title("🛡️ AgentForge")
 st.caption("Verification-First Autonomous Multi-Agent Research Workspace  •  GENISYS '27")
@@ -169,14 +67,15 @@ with st.sidebar:
     )
     st.divider()
     st.markdown(
-        "**Active Pipeline Mode**\n\n"
-        "🟢 Live Tools Active (`web_search`, `pdf_extractor`, `audit_logger`)\n\n"
-        "🟡 Solo UI Preview *(LangGraph Brain connects in Phase 4 Merge)*"
+        "**Active System Status**\n\n"
+        "🟢 **Brain:** LangGraph Multi-Agent Orchestrator\n\n"
+        "🟢 **Tools:** Tavily Search + PyMuPDF + Citation Guardrail\n\n"
+        f"🛡️ **Loop Cap:** Max {MAX_ITERATIONS} Re-Plan Retries"
     )
 
 
 # ---------------------------------------------------------
-# 4. INPUT ZONE (TOPIC + PDF UPLOADER)
+# 3. INPUT ZONE (TOPIC + PDF UPLOADER)
 # ---------------------------------------------------------
 st.subheader("1. Define Your Research Question & Sources")
 
@@ -200,13 +99,16 @@ if st.button("Step 1: Generate Research Plan", type="secondary"):
     if not topic.strip():
         st.warning("Please enter a research topic first.")
     else:
-        draft_questions = _draft_preview_plan(topic)
+        with st.spinner("🧠 Planner Agent is breaking your topic into sub-questions..."):
+            plan_output = planner_node(create_initial_state(topic=topic))
+            draft_questions = plan_output.get("sub_questions", [topic.strip()])
         st.session_state.sub_questions_text = "\n".join(draft_questions)
         st.session_state.plan_ready = True
+        st.session_state.conflicts_reviewed = False
 
 
 # ---------------------------------------------------------
-# 5. HUMAN-IN-THE-LOOP (HITL #1): APPROVE OR EDIT PLAN
+# 4. HUMAN-IN-THE-LOOP (HITL #1): APPROVE OR EDIT PLAN
 # ---------------------------------------------------------
 if st.session_state.plan_ready:
     st.divider()
@@ -216,7 +118,7 @@ if st.session_state.plan_ready:
     edited_plan = st.text_area(
         "Sub-Questions to Investigate",
         value=st.session_state.sub_questions_text,
-        height=115,
+        height=120,
     )
     st.session_state.sub_questions_text = edited_plan
 
@@ -228,9 +130,10 @@ if st.session_state.plan_ready:
         elif not approved_questions:
             st.warning("Please keep at least one sub-question before running.")
         else:
-            # Live streaming progress panel (`st.status`)
-            with st.status("Running AgentForge Verified Research Pipeline...", expanded=True) as status:
-                # Stage A: Extract uploaded PDFs using Member 2's real PyMuPDF tool
+            st.session_state.conflicts_reviewed = False
+
+            with st.status("Running AgentForge Multi-Agent Verification Loop...", expanded=True) as status:
+                # Stage A: Extract uploaded PDFs using PyMuPDF
                 pdf_sources: List[SourceRecord] = []
                 if uploaded_pdfs:
                     st.write(f"📄 Extracting text from {len(uploaded_pdfs)} uploaded PDF(s) via PyMuPDF...")
@@ -244,50 +147,71 @@ if st.session_state.plan_ready:
                         pdf_sources.extend(pages)
                     st.write(f"   ✓ Extracted **{len(pdf_sources)}** readable PDF page(s).")
                 else:
-                    st.write("📄 No PDFs uploaded — proceeding with live web discovery.")
+                    st.write("📄 No PDFs uploaded — proceeding with live Tavily web discovery.")
 
-                # Stage B: Search live web using Member 2's real Tavily tool
-                st.write(f"🌐 Searching web via Tavily for {len(approved_questions)} approved sub-question(s)...")
-                web_sources = search_sub_questions(
-                    sub_questions=approved_questions,
-                    max_results_per_query=max_results,
-                    start_id=1,
-                )
-                st.write(f"   ✓ Retrieved **{len(web_sources)}** unique web source(s).")
-
-                # Stage C: Build shared AgentState contract (`state.py`)
-                all_sources = web_sources + pdf_sources
-                state: AgentState = create_initial_state(
+                # Stage B: Build shared AgentState with human-approved sub_questions
+                initial_state: AgentState = create_initial_state(
                     topic=topic,
-                    initial_sources=all_sources,
+                    initial_sources=pdf_sources,
                 )
-                state["sub_questions"] = approved_questions
-                state["iteration_count"] = 1
+                initial_state["sub_questions"] = approved_questions
 
-                # --- PHASE 4 INTEGRATION HOOK ---
-                # In Phase 4 (Team Mode Merge), we will invoke Member 1's LangGraph
-                # workflow here so the real Verifier, Re-Plan Loop, and Reporter run!
-                st.write("🔍 Cross-checking claims & assembling strictly cited brief...")
-                claims, final_report = _build_solo_preview_claims_and_report(topic, all_sources)
-                state["claims"] = claims
-                state["final_report"] = final_report
+                # Stage C: Stream the live LangGraph Orchestrator (starts at `retrieve` since HITL #1 approved the plan)
+                graph = build_live_graph(
+                    max_results_per_query=max_results,
+                    start_from="retrieve",
+                )
+                final_state: Dict[str, Any] = dict(initial_state)
 
-                # Stage D: Run Member 2's real Code-Level Citation Check & Audit Logger
+                for event in graph.stream(initial_state):
+                    for node_name, node_output in event.items():
+                        final_state.update(node_output)
+
+                        if node_name == "retrieve":
+                            st.write(
+                                f"🌐 **Discovery Agent:** Evidence pool now holds "
+                                f"**{len(final_state['sources'])}** unique source(s) (Web + PDF)."
+                            )
+                        elif node_name == "verifier":
+                            claims = final_state.get("claims", [])
+                            v_cnt = sum(1 for c in claims if c["status"] == "Verified")
+                            c_cnt = sum(1 for c in claims if c["status"] == "Conflicting")
+                            u_cnt = sum(1 for c in claims if c["status"] == "Unverified")
+                            st.write(
+                                f"🔍 **Verification Agent:** Checked **{len(claims)}** claims "
+                                f"(🟢 {v_cnt} Verified | 🟠 {c_cnt} Conflicting | ⚪ {u_cnt} Unverified)."
+                            )
+                        elif node_name == "prepare_replan":
+                            loop_num = final_state.get("iteration_count", 1)
+                            st.write(
+                                f"🔄 **Orchestrator:** Conflicts or gaps detected — launching "
+                                f"**Re-Plan Loop #{loop_num}/{MAX_ITERATIONS}**..."
+                            )
+                        elif node_name == "planner":
+                            follow_ups = final_state.get("sub_questions", [])
+                            st.write(
+                                f"🧠 **Planner Agent (Re-Plan):** Generated **{len(follow_ups)}** "
+                                "targeted follow-up query(ies)."
+                            )
+                        elif node_name == "reporter":
+                            st.write("📝 **Analysis & Reporter Agent:** Synthesized strictly cited Markdown brief.")
+
+                # Stage D: Code-Level Citation Check & Persistent JSON Audit Log
                 st.write("🛡️ Running code-level citation check & writing `audit_log.json`...")
-                audit_entry = save_audit_log(state, log_path="audit_log.json")
+                audit_entry = save_audit_log(final_state, log_path="audit_log.json")
 
                 status.update(
-                    label="Research Complete — Citations Audited & Logged!",
+                    label="Research Complete — Multi-Agent Verification & Audit Passed!",
                     state="complete",
                     expanded=False,
                 )
 
-            st.session_state.last_state = state
+            st.session_state.last_state = final_state
             st.session_state.last_audit = audit_entry
 
 
 # ---------------------------------------------------------
-# 6. RESULTS DASHBOARD (METRICS + 4 TABS)
+# 5. RESULTS DASHBOARD (METRICS + HITL #2 + 4 TABS)
 # ---------------------------------------------------------
 if st.session_state.last_state and st.session_state.last_audit:
     state: AgentState = st.session_state.last_state
@@ -297,12 +221,29 @@ if st.session_state.last_state and st.session_state.last_audit:
 
     st.divider()
 
-    # Top KPI Strip
-    m1, m2, m3, m4 = st.columns(4)
+    # Top KPI Strip (5 Metrics)
+    m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Sources Gathered", len(state["sources"]))
     m2.metric("Verified Claims", breakdown.get("Verified", 0))
     m3.metric("Conflicting Claims", breakdown.get("Conflicting", 0))
-    m4.metric("Citation Accuracy", f"{citation_audit['citation_accuracy_pct']}%")
+    m4.metric("Re-Plan Loops", f"{state.get('iteration_count', 0)} / {MAX_ITERATIONS}")
+    m5.metric("Citation Accuracy", f"{citation_audit['citation_accuracy_pct']}%")
+
+    # HITL #2: Flagged Conflict Review Gate (shows whenever unresolved conflicts exist)
+    conflicting_claims = [c for c in state.get("claims", []) if c.get("status") == "Conflicting"]
+    if conflicting_claims:
+        with st.container(border=True):
+            st.warning(
+                f"⚠️ **Human-in-the-Loop (HITL #2): {len(conflicting_claims)} Conflicting Claim(s) Flagged** — "
+                "Sources still disagreed after automated re-research. Review both sides below before sharing."
+            )
+            for idx, c in enumerate(conflicting_claims, start=1):
+                src_tags = ", ".join(f"[{sid}]" for sid in c.get("source_ids", []))
+                st.markdown(f"**{idx}. {c['claim']}** ({src_tags})  \n*{c.get('notes', '')}*")
+            st.session_state.conflicts_reviewed = st.checkbox(
+                "I have reviewed the flagged conflicting evidence above.",
+                value=st.session_state.conflicts_reviewed,
+            )
 
     tab_report, tab_verify, tab_sources, tab_audit = st.tabs(
         [
@@ -381,3 +322,4 @@ if st.session_state.last_state and st.session_state.last_audit:
             mime="application/json",
         )
         st.json(audit_entry)
+        
